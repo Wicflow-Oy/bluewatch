@@ -1,0 +1,173 @@
+# scan-shared.yml: the security half of this repo's CI, called from ci.yml. It is a copy of Wicflow's shared
+# scan workflow, which a public repo can't call; only this header differs. Don't edit it here: copy it again
+# when the shared one changes.
+#
+#   scan / gitleaks   secrets in the commits the pull request adds; drafts too, since a draft must not
+#                     hide a leaked key
+#   scan / semgrep    security findings the pull request adds (Semgrep CE, p/default, severity ERROR);
+#                     skipped on drafts, runs when the PR is marked ready
+#
+# Both judge only what the pull request changes. Both fail a PR that changes a gitleaks config
+# (.gitleaks.toml, or .gitleaks.json, which gitleaks prefers), .gitleaksignore or .semgrepignore in any
+# folder, since those could switch the scan off: a maintainer reviews such a PR and merges it past the check.
+#
+# Call it only from a pull_request workflow and never pass secrets: it needs none.
+#
+# Pins: the gitleaks release is checked against its SHA-256 and the Semgrep image is pinned by digest.
+# To update, change the version and its checksum or digest together.
+# The Semgrep rules (p/default) are not pinned: they come from semgrep.dev on every run, so new
+# rules apply at once, and a semgrep.dev outage fails this check until it is back.
+# False positive: a `gitleaks:allow` or `nosemgrep` comment on that line, with the reason next to it.
+
+name: scan
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz, from the release's checksums file.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Pull requests only
+        run: test -n "$BASE_SHA" || { echo "::error::scan.yml runs on pull requests only"; exit 1; }
+
+      # Full history so the base..head range resolves. Checks out the PR head, not the merge commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Refuse changes to scan settings
+        run: |
+          set -eu
+          base="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+          changed="$(git diff --name-only "$base" "$HEAD_SHA" -- ':(glob)**/.gitleaks.*' ':(glob)**/.gitleaksignore' ':(glob)**/.semgrepignore')"
+          if [ -n "$changed" ]; then
+            echo "::error::This PR changes scan settings ($changed). An operator reviews it and merges it past this check."
+            exit 1
+          fi
+
+      - name: Install gitleaks (pinned, checksum verified)
+        run: |
+          set -eu
+          file="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$file" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${file}"
+          echo "${GITLEAKS_SHA256}  ${file}" | sha256sum -c -
+          tar -xzf "$file" gitleaks
+          rm -f "$file"
+          ./gitleaks version
+
+      # Every commit this PR adds, including keys added and removed again within the PR. Plain git log
+      # shows no diff for merge commits, so a key typed into a conflict resolution would pass;
+      # --remerge-diff shows what a merge added beyond git's own merge (paths then start with "b/",
+      # which unanchored path allowlists still match). It skips octopus merges (3+ parents), so those are
+      # refused. GIT_ATTR_SOURCE (git's empty tree) keeps a .gitattributes line (-diff, binary) from hiding a
+      # file, --no-mailmap keeps a PR's .mailmap out, and any message from git fails the step.
+      # Exit code 1 on a finding fails the check.
+      - name: Scan PR commits
+        run: |
+          set -eu
+          export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          opts=(--no-mailmap --remerge-diff "${BASE_SHA}..${HEAD_SHA}")
+          octopus="$(git rev-list --min-parents=3 "${BASE_SHA}..${HEAD_SHA}")"
+          if [ -n "$octopus" ]; then
+            echo "::error::This PR has an octopus merge ($octopus), which the scan can't read. Merge one branch at a time."
+            exit 1
+          fi
+          # gitleaks reports "no leaks found" when git prints an error, so the same git log runs first. Like
+          # gitleaks, it lets git's too-many-renames warning through (the scan still reads every file then).
+          if ! git log -p -U0 "${opts[@]}" > /dev/null 2> "$RUNNER_TEMP/git-log.err" ||
+            grep -qv -e 'rename detection was skipped' -e 'diff.renameLimit' "$RUNNER_TEMP/git-log.err"; then
+            echo "::error::git printed an error while reading this PR's commits, so the scan can't trust its result:"
+            cat "$RUNNER_TEMP/git-log.err"
+            exit 1
+          fi
+          ./gitleaks git --log-opts="${opts[*]}" --redact --no-banner --verbose --exit-code 1
+
+  semgrep:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SEMGREP_IMAGE: semgrep/semgrep:1.189.0@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Pull requests only
+        run: test -n "$BASE_SHA" || { echo "::error::scan.yml runs on pull requests only"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Findings that already exist at the point the branch started are left out (--baseline-commit),
+      # so only what this PR adds can fail it. Runs as the runner's user so git accepts the checkout.
+      # --x-ignore-semgrepignore-files: without it Semgrep's built-in ignore list skips every test/,
+      # tests/, build/, dist/ and vendor/ folder and the check passes. It's an internal option: recheck it
+      # when the image changes (a Semgrep without it exits 2, so the check fails rather than passes).
+      # Semgrep picks the language by extension, and by the #! line only in executable files, so it skips
+      # .mts and .cts files and other Python and Node scripts without an extension. It scans two throwaway
+      # commits, the base and the PR, each with a copy of those files under a name it reads
+      # (seed.mts.scan-copy.ts, run.scan-copy.js); a finding in a copy is in the original.
+      - name: Scan what the PR changes
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit # a failed command inside $(...) fails the step too
+          base="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+          changed="$(git diff --name-only "$base" "$HEAD_SHA" -- ':(glob)**/.gitleaks.*' ':(glob)**/.gitleaksignore' ':(glob)**/.semgrepignore')"
+          if [ -n "$changed" ]; then
+            echo "::error::This PR changes scan settings ($changed). An operator reviews it and merges it past this check."
+            exit 1
+          fi
+          # Prints a commit with parent $2: the files of commit $1 plus the copies.
+          with_copies() {
+            local index="$RUNNER_TEMP/copies.index" entry mode type oid path ext first copy tree
+            GIT_INDEX_FILE="$index" git read-tree "$1"
+            git ls-tree -r -z "$1" | while IFS= read -r -d '' entry; do
+              read -r mode type oid <<< "${entry%%$'\t'*}"
+              path="${entry#*$'\t'}"
+              [ "$type" = blob ] && [ "$mode" != 120000 ] || continue
+              case "${path##*/}" in
+                *.mts | *.cts) ext=ts ;;
+                *.*) continue ;;
+                *)
+                  first=""
+                  IFS= read -r first < <(git cat-file blob "$oid" | head -c 200 | tr -d '\0') || true
+                  case "$first" in
+                    '#!'*python*) ext=py ;;
+                    '#!'*node*) ext=js ;;
+                    *) continue ;;
+                  esac ;;
+              esac
+              copy="$path.scan-copy.$ext"
+              if git cat-file -e "$1:$copy" 2> /dev/null; then
+                echo "::error::$copy is the name this scan gives its copy of $path. Rename it." >&2
+                exit 1
+              fi
+              printf '%s %s\t%s\0' "$mode" "$oid" "$copy"
+            done | GIT_INDEX_FILE="$index" git update-index -z --index-info
+            tree="$(GIT_INDEX_FILE="$index" git write-tree)"
+            rm -f "$index"
+            git -c user.name=scan -c user.email=scan@localhost commit-tree "$tree" -p "$2" -m "copies for semgrep"
+          }
+          base_scan="$(with_copies "$base" "$base")"
+          head_scan="$(with_copies "$HEAD_SHA" "$base_scan")"
+          git checkout -q --detach "$head_scan"
+          echo "Copies made for Semgrep (a finding in one is in the original):"
+          git diff --name-only "$HEAD_SHA" "$head_scan"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" \
+            semgrep scan --config p/default --severity ERROR --error --metrics=off --disable-version-check \
+            --baseline-commit "$base_scan" --x-ignore-semgrepignore-files

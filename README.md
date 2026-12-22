@@ -93,7 +93,16 @@ The data flow, the design decisions and how to add a preset, a register or a lan
 (cd frontend && npm run check)       # prettier, eslint and the TypeScript check
 ```
 
-The front end has no unit tests of its own: the type check covers the shared contracts and the translation catalogues, and the backend tests cover the API it renders. CI runs the same commands plus the front-end build on every push (`.github/workflows/ci.yml`).
+The front end has no unit tests of its own: the type check covers the shared contracts and the translation catalogues, and the backend tests cover the API it renders. CI runs the same commands plus the front-end build on every pull request and on main after a merge (`.github/workflows/ci.yml`).
+
+## Making a change
+
+1. Branch from main: `git switch -c <you>/<short-slug>`.
+2. Make the change and run the tests (see CLAUDE.md, "Run the tests").
+3. Push and open a pull request: a draft while you work, ready for review when it's done.
+   CI scans for secrets and security bugs and runs the tests.
+4. Merge when CI is green after the PR was marked ready (on a draft only gitleaks runs), and after
+   any review this repo asks for.
 
 ## Maintenance commands
 
