@@ -1,20 +1,49 @@
-name: CI
+# ci.yml: checks on every pull request.
+# Keep the names "scan" and "tests": the merge rule looks for the checks "scan / gitleaks",
+# "scan / semgrep" and "tests".
+#
+#   scan       gitleaks + Semgrep on what the pull request adds (scan-shared.yml)
+#   backend    lint, format check and tests on Python 3.12
+#   frontend   prettier, eslint, the TypeScript check and the build on Node 24
+#   tests      the gate: fails unless backend and frontend both passed
+#
+# The commands are the same as "Run the tests" in CLAUDE.md.
+#
+# Drafts run only gitleaks, and tests fails on them on purpose; marking the PR ready runs everything.
+# The tests also run on push to main: that run is the one test of what a merge made. scan works only on
+# pull requests, so it skips there. A newer push cancels the older run, and nothing runs on a schedule.
+
+name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  scan:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/scan-shared.yml
+
   backend:
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12" # same as the Dockerfile
           cache: pip
       - run: pip install -e ".[dev]"
       - run: ruff check .
@@ -22,17 +51,35 @@ jobs:
       - run: pytest
 
   frontend:
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: "24"
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24 # same major as the Dockerfile
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run check
       - run: npm run build
+
+  tests:
+    needs: [backend, frontend]
+    # Runs on drafts too, and fails there: a skipped check counts as passed, and that pass would still stand
+    # while the parts run after the PR is marked ready.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - if: github.event.pull_request.draft
+        run: |
+          echo "::error::This run is from the draft. Mark the PR ready to run the tests. Already ready? Wait for the newer run: re-running this one cancels it."
+          exit 1
+      - run: exit ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')) && 1 || 0 }}
